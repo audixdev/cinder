@@ -214,7 +214,8 @@ A package works on the release it was built on and newer ones.
 Set the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, commit,
 and push a tag with the same version, such as `v0.2.0`. GitHub Actions builds the
 packages, tests them on every supported distribution and attaches them to a
-**draft** release for you to publish.
+**draft** release for you to publish. Its notes list every commit since the previous
+version.
 
 ## Licence
 

@@ -186,30 +186,30 @@ To make your own, create `themes/NAME.toml` in the config folder and set
 the theme updates open windows right away.
 
 ```toml
-foreground = "#e8dfd6"
-background = "#171412"
-cursor = "#ff8a4c"
-cursor_text = "#171412"
-selection_background = "#4a3b32"
-selection_foreground = "#f7efe7"
+foreground = "#d5def2"
+background = "#0d1533"
+cursor = "#4c7dff"
+cursor_text = "#0d1533"
+selection_background = "#2a3d78"
+selection_foreground = "#f2f6ff"
 
 [normal]
-black = "#2a2522"
-red = "#e5534b"
-green = "#8fb573"
-yellow = "#e8b45a"
-blue = "#6c9fd4"
-magenta = "#c58ac9"
-cyan = "#6fb8b0"
-white = "#cfc4b9"
+black = "#1c274d"
+red = "#ed6478"
+green = "#74c69a"
+yellow = "#e6bd6a"
+blue = "#5f8cff"
+magenta = "#b48cf2"
+cyan = "#62bfdc"
+white = "#b4c0dc"
 
 [bright]
-black = "#6b615a"
+black = "#6b7aa8"
 # and so on, with the same eight names
 
 [indexed]
 # Any of the 256 colours by number.
-208 = "#ff8a4c"
+208 = "#4c7dff"
 ```
 
 Every colour is optional:

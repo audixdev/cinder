@@ -463,7 +463,7 @@ fn parse_theme(text: &str, base: Option<Palette>) -> Result<Palette, String> {
     ];
     let file: ThemeFile = toml::from_str(text).map_err(|e| describe(&e, text))?;
     let color = |name: &str, value: &str| {
-        Rgb::parse(value).ok_or_else(|| format!("{name}: \"{value}\" is not a colour like #ff8a4c"))
+        Rgb::parse(value).ok_or_else(|| format!("{name}: \"{value}\" is not a colour like #4c7dff"))
     };
     let optional = |name: &str, value: &Option<String>| match value {
         Some(value) => color(name, value).map(Some),
