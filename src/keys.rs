@@ -1,6 +1,6 @@
 //! Turning key presses into the bytes programs expect.
 
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 /// Encodes a key press. `text` is what the key would type, layout applied.
 pub fn encode(
@@ -84,6 +84,24 @@ pub fn encode(
     with_alt(text.as_bytes())
 }
 
+/// The key for shortcuts. On layouts without Latin letters, such as Greek or
+/// Russian, that is the letter at the same place on a US keyboard.
+pub fn for_shortcuts(key: Key, physical: PhysicalKey) -> Key {
+    use KeyCode::*;
+    const LETTERS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    let foreign = |s: &str| s.chars().any(|c| c.is_alphabetic() && c > '\u{24f}');
+    if let (Key::Character(s), PhysicalKey::Code(code)) = (&key, physical)
+        && foreign(s)
+        && let Some(i) = LETTERS.iter().position(|l| *l == code)
+    {
+        return Key::Character(((b'a' + i as u8) as char).to_string().into());
+    }
+    key
+}
+
 fn single_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
     chars.next().filter(|_| chars.next().is_none())
@@ -144,6 +162,18 @@ mod tests {
         assert_eq!(named(NamedKey::Tab, SHIFT, false), "\x1b[Z");
         assert_eq!(named(NamedKey::Backspace, NONE, false), "\x7f");
         assert_eq!(named(NamedKey::Enter, ALT, false), "\x1b\r");
+    }
+
+    #[test]
+    fn shortcuts_work_on_other_alphabets() {
+        let get = |s: &str, code| match for_shortcuts(Key::Character(s.into()), code) {
+            Key::Character(s) => s.to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(get("с", PhysicalKey::Code(KeyCode::KeyC)), "c");
+        // AZERTY has Latin letters, in other places.
+        assert_eq!(get("a", PhysicalKey::Code(KeyCode::KeyQ)), "a");
+        assert_eq!(get("é", PhysicalKey::Code(KeyCode::Digit2)), "é");
     }
 
     #[test]

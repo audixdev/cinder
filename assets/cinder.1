@@ -1,0 +1,111 @@
+.Dd December 27, 2026
+.Dt CINDER 1
+.Os
+.Sh NAME
+.Nm cinder
+.Nd fast, lightweight terminal emulator that plays video
+.Sh SYNOPSIS
+.Nm
+.Op Fl \-backend Ar name
+.Op Fl \-working\-directory Ar dir
+.Op Fl \-title Ar title
+.Op Fl e Ar command Op Ar arg ...
+.Nm
+.Fl \-init\-config | \-help | \-version
+.Sh DESCRIPTION
+.Nm
+is a terminal emulator for Wayland and X11.
+It draws with OpenGL and shows images and video that programs send with the
+kitty graphics protocol.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl e , \-command Ar command Op Ar arg ...
+Run a command instead of the shell.
+Everything after this option belongs to the command.
+.It Fl \-backend Ar name
+Use
+.Cm wayland
+or
+.Cm x11 .
+The default,
+.Cm auto ,
+prefers Wayland if a compositor answers.
+.It Fl \-working\-directory Ar dir
+Start in this directory.
+.It Fl \-title Ar title
+Window title until a program sets one.
+.It Fl \-init\-config
+Write a commented example configuration.
+Never overwrites a file.
+.It Fl h , \-help
+Show a summary of the options.
+.It Fl V , \-version
+Show the version and git revision.
+.El
+.Sh KEYS
+These defaults can be changed in the configuration.
+.Pp
+.Bl -tag -width "Ctrl+Shift+Up, Down" -compact
+.It Ctrl+Shift+C, V
+Copy, paste
+.It Shift+Insert
+Paste the primary selection
+.It Shift+PageUp, PageDown
+Scroll by a page
+.It Ctrl+Shift+Up, Down
+Scroll by a line
+.It Shift+Home, End
+Go to the oldest or newest line
+.It Ctrl+Plus, Minus, 0
+Larger, smaller or normal text
+.It Ctrl+Shift+N
+New window in the same directory
+.It Ctrl+Shift+R
+Read the configuration again
+.It F11
+Full screen
+.El
+.Pp
+Hold Ctrl and click to open a link.
+Hold Shift to select text in programs that use the mouse.
+.Sh VIDEO
+.Dl mpv \-\-vo=kitty \-\-vo\-kitty\-use\-shm=yes video.mp4
+.Sh ENVIRONMENT
+.Bl -tag -width XDG_CONFIG_HOME
+.It Ev SHELL
+The shell to start.
+.It Ev XDG_CONFIG_HOME
+Where to look for the
+.Pa cinder
+configuration directory instead of
+.Pa ~/.config .
+.It Ev CINDER_TIMING
+If set, print how long each step of starting takes.
+.It Ev CINDER_STATS
+If set, print drawing statistics on exit.
+.El
+.Pp
+Programs in the terminal get
+.Ev TERM
+set to
+.Dq xterm-cinder ,
+or to
+.Dq xterm-256color
+if that entry is not installed.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/cinder/config.toml
+Settings.
+All are described at
+.Lk https://github.com/audixdev/cinder/blob/main/docs/config.md .
+.It Pa ~/.config/cinder/themes/*.toml
+Colour themes.
+.El
+.Pp
+Changes apply to open windows as soon as they are saved.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr mpv 1 ,
+.Xr terminfo 5

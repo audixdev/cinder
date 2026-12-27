@@ -56,6 +56,11 @@ pub struct Palette {
     pub fg: Rgb,
     pub bg: Rgb,
     pub cursor: Rgb,
+    /// Text under a block cursor; the background colour if not set.
+    pub cursor_text: Option<Rgb>,
+    pub selection_bg: Rgb,
+    /// Selected text; keeps its own colour if not set.
+    pub selection_fg: Option<Rgb>,
     pub indexed: [Rgb; 256],
 }
 
@@ -75,6 +80,9 @@ impl Palette {
             fg,
             bg,
             cursor,
+            cursor_text: None,
+            selection_bg: bg.mix(fg, 60),
+            selection_fg: None,
             indexed,
         }
     }

@@ -6,14 +6,50 @@ rust-version = "1.88"
 description = "A fast, lightweight terminal emulator that plays video"
 license = "MIT"
 repository = "https://github.com/audixdev/cinder"
+exclude = ["/.github", "/branding", "/nix", "/packaging"]
+
+[package.metadata.deb]
+maintainer = "audixdev <audixdev@users.noreply.github.com>"
+copyright = "2026, audixdev"
+license-file = ["LICENSE", "0"]
+section = "x11"
+extended-description = """
+Cinder is a terminal emulator for Wayland and X11, drawn with OpenGL. It has \
+true colour, ligatures, colour emoji, clickable links, themes and live \
+configuration, and shows images and video sent with the kitty graphics protocol."""
+# $auto finds the linked libraries; the rest are opened at run time.
+depends = """$auto, libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, \
+libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0"""
+recommends = "libgl1-mesa-dri, xdg-utils, fonts-dejavu-core | fonts-noto-mono, fonts-noto-color-emoji"
+suggests = "mpv"
+# packaging/build-deb.sh prepares the files in target/package.
+assets = [
+    ["target/release/cinder", "usr/bin/", "755"],
+    ["assets/cinder.desktop", "usr/share/applications/", "644"],
+    ["branding/icon.svg", "usr/share/icons/hicolor/scalable/apps/cinder.svg", "644"],
+    ["target/package/cinder.1.gz", "usr/share/man/man1/", "644"],
+    ["target/package/terminfo/x/xterm-cinder", "usr/share/terminfo/x/", "644"],
+    ["README.md", "usr/share/doc/cinder/", "644"],
+    ["docs/config.md", "usr/share/doc/cinder/", "644"],
+    ["assets/config.example.toml", "usr/share/doc/cinder/examples/config.toml", "644"],
+]
 
 [dependencies]
+arboard = { version = "3.7", default-features = false }
+base64 = "0.22"
+flate2 = "1.1"
 fontconfig = "0.11"
 glow = "0.18"
 glutin = { version = "0.32", default-features = false, features = ["egl", "glx", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2"
+memchr = "2.7"
 raw-window-handle = "0.6"
-rustix = { version = "1.1", features = ["event", "fs", "mm", "process", "pty", "stdio", "termios"] }
+rustix = { version = "1.1", features = ["event", "fs", "mm", "process", "pty", "shm", "stdio", "termios"] }
+serde = { version = "1.0", features = ["derive"] }
+smithay-clipboard = { version = "0.7", default-features = false, features = ["dlopen"] }
 swash = "0.2"
+toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
 unicode-width = "0.2"
 vte = "0.15"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }

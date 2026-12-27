@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Cinder">
+  <title>Cinder</title>
+  <defs>
+    <linearGradient id="ember" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffcc73"/>
+      <stop offset="0.5" stop-color="#ff8a4c"/>
+      <stop offset="1" stop-color="#e5534b"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2522"/>
+      <stop offset="1" stop-color="#171412"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0" stop-color="#ff8a4c" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ff8a4c" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g>
+    <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#shell)" stroke="#3a332e" stroke-width="3"/>
+    <circle cx="168" cy="164" r="84" fill="url(#glow)"/>
+    <path d="M62 84l46 44-46 44" fill="none" stroke="#f7efe7" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="138" y="132" width="60" height="60" rx="13" fill="url(#ember)"/>
+    <rect x="150" y="96" width="20" height="20" rx="5" fill="#ff8a4c"/>
+    <rect x="182" y="78" width="14" height="14" rx="4" fill="#ffb060"/>
+    <rect x="164" y="54" width="9" height="9" rx="2.5" fill="#ffcc73"/>
+  </g>
+</svg>

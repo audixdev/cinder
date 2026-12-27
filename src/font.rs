@@ -10,8 +10,12 @@ use fontconfig::{CharSet, Fontconfig, Pattern};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use swash::scale::image::{Content, Image};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::ShapeContext;
+use swash::text::{Codepoint, Script};
 use swash::zeno::{Angle, Format, Transform};
-use swash::{CacheKey, FontRef};
+use swash::{CacheKey, FontRef, NormalizedCoord};
+
+use crate::config;
 
 const FC_WEIGHT_REGULAR: i32 = 80;
 const FC_WEIGHT_BOLD: i32 = 200;
@@ -98,21 +102,35 @@ impl Drop for Mapping {
 struct Face {
     path: PathBuf,
     index: i32,
+    /// Position on each axis of a variable font; empty for others.
+    coords: Vec<NormalizedCoord>,
     file: Mapping,
     offset: u32,
     key: CacheKey,
 }
 
 impl Face {
-    fn open(path: &str, index: i32) -> io::Result<Self> {
+    fn open(path: &str, index: i32, style: Style) -> io::Result<Self> {
         let bad = || io::Error::other(format!("cannot read font {path}"));
         let file = Mapping::open(Path::new(path))?;
-        // The high bits select a named instance of a variable font.
         let font = FontRef::from_index(file.data(), (index & 0xffff) as usize).ok_or_else(bad)?;
+        // The high bits select a named instance of a variable font. Otherwise
+        // set the axes ourselves, if there are any.
+        let instance = (index >> 16) & 0x7fff;
+        let named = (instance as usize)
+            .checked_sub(1)
+            .and_then(|i| font.instances().nth(i));
+        let weight = if style.bold { 700.0 } else { 400.0 };
+        let axes = [("wght", weight), ("ital", style.italic as u8 as f32)];
+        let coords = match named {
+            Some(instance) => instance.normalized_coords().collect(),
+            None => font.variations().normalized_coords(axes).collect(),
+        };
         let (offset, key) = (font.offset, font.key);
         Ok(Face {
             path: path.into(),
             index,
+            coords,
             file,
             offset,
             key,
@@ -132,31 +150,68 @@ impl Face {
     }
 }
 
+/// A glyph ready to be drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct GlyphId {
+    face: u16,
+    glyph: u16,
+    /// Imitated styles, for families that lack them.
+    bold: bool,
+    italic: bool,
+    /// Cells it may take up; 0 if it may stick out, as in ligatures.
+    cells: u8,
+    /// Size in percent, reduced to make symbols of several glyphs fit.
+    scale: u8,
+}
+
+/// Where shaping put a glyph.
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub id: GlyphId,
+    /// Which cell of the run it belongs to.
+    pub cell: usize,
+    /// Offset from that cell, in pixels.
+    pub x: f32,
+    pub y: f32,
+}
+
 pub struct Fonts {
     fc: Fontconfig,
-    family: String,
+    config: config::Font,
     /// Size in pixels per em.
     px: f32,
     faces: Vec<Face>,
     /// The main family's face for each style, found when first needed.
     styles: [Option<usize>; 4],
     /// Fallback faces for characters the main family lacks.
-    fallback: HashMap<(char, Style), Option<usize>>,
+    fallback: HashMap<(char, Style, bool), Option<usize>>,
+    features: Vec<(String, u16)>,
     context: ScaleContext,
+    shaper: ShapeContext,
     metrics: Metrics,
 }
 
 impl Fonts {
-    pub fn new(family: &str, px: f32) -> io::Result<Self> {
+    pub fn new(config: &config::Font, px: f32) -> io::Result<Self> {
         let fc = Fontconfig::new().ok_or_else(|| io::Error::other("fontconfig failed to start"))?;
+        let mut features = Vec::new();
+        if !config.ligatures {
+            features.extend(["liga", "clig", "calt"].map(|tag| (tag.to_string(), 0)));
+        }
+        features.extend(config.features.iter().map(|f| match f.strip_prefix('-') {
+            Some(tag) => (tag.to_string(), 0),
+            None => (f.clone(), 1),
+        }));
         let mut fonts = Fonts {
             fc,
-            family: family.into(),
+            config: config.clone(),
             px,
             faces: Vec::new(),
             styles: [None; 4],
             fallback: HashMap::new(),
+            features,
             context: ScaleContext::new(),
+            shaper: ShapeContext::new(),
             metrics: Metrics {
                 cell_w: 1,
                 cell_h: 1,
@@ -167,7 +222,7 @@ impl Fonts {
             },
         };
         let regular = fonts
-            .search(Style::default(), None)
+            .search(Style::default(), None, false)
             .ok_or_else(|| io::Error::other("no usable font found; is any font installed?"))?;
         fonts.styles[0] = Some(regular);
         fonts.set_size(px);
@@ -180,34 +235,35 @@ impl Fonts {
 
     pub fn set_size(&mut self, px: f32) {
         self.px = px.clamp(4.0, 400.0);
-        let font = self.faces[self.styles[0].unwrap_or(0)].font();
-        let m = font.metrics(&[]).scale(self.px);
-        let advance = font
-            .glyph_metrics(&[])
-            .scale(self.px)
-            .advance_width(font.charmap().map('0'));
+        let face = &self.faces[self.styles[0].unwrap_or(0)];
+        let (font, coords) = (face.font(), &face.coords);
+        let m = font.metrics(coords).scale(self.px);
+        let glyphs = font.glyph_metrics(coords).scale(self.px);
+        let advance = glyphs.advance_width(font.charmap().map('0'));
         let leading = m.leading.max(0.0);
-        let baseline = (m.ascent + leading / 2.0).round() as i32;
+        let natural = m.ascent + m.descent + leading;
+        let height = natural * self.config.line_height;
+        let baseline = (m.ascent + (height - natural + leading) / 2.0).round() as i32;
         let stroke = (m.stroke_size.round() as i32).max(1);
-        let cell_h = ((m.ascent + m.descent + leading).ceil() as i32).max(1);
+        let cell_h = (height.ceil() as i32).max(1);
+        let lowest = (cell_h - stroke).max(baseline + 1);
         self.metrics = Metrics {
             cell_w: (advance.round() as i32).max(1),
             cell_h,
             baseline,
-            underline_y: (baseline - m.underline_offset.round() as i32)
-                .clamp(baseline + 1, (cell_h - stroke).max(baseline + 1)),
+            underline_y: (baseline - m.underline_offset.round() as i32).clamp(baseline + 1, lowest),
             strikeout_y: baseline - m.strikeout_offset.round() as i32,
             stroke,
         };
     }
 
     /// Asks fontconfig for a face, optionally one that has a given character.
-    fn search(&mut self, style: Style, c: Option<char>) -> Option<usize> {
+    fn search(&mut self, style: Style, c: Option<char>, emoji: bool) -> Option<usize> {
         let mut pattern = Pattern::new(&self.fc).ok()?;
-        if c.is_some_and(is_emoji) {
+        if emoji {
             pattern.add_string(c"family", c"emoji").ok()?;
         }
-        let family = CString::new(self.family.as_str()).ok()?;
+        let family = CString::new(self.config.family.as_str()).ok()?;
         pattern.add_string(c"family", &family).ok()?;
         let weight = if style.bold {
             FC_WEIGHT_BOLD
@@ -231,14 +287,22 @@ impl Fonts {
         pattern.default_substitute();
         let found = pattern.font_match().ok()?;
         let (path, index) = (found.filename().ok()?, found.face_index().unwrap_or(0));
+        let same = |f: &Face| f.path == Path::new(path) && f.index == index;
         if let Some(i) = self
             .faces
             .iter()
-            .position(|f| f.path == Path::new(path) && f.index == index)
+            .position(|f| same(f) && f.coords.is_empty())
         {
             return Some(i);
         }
-        let face = Face::open(path, index).ok()?;
+        let face = Face::open(path, index, style).ok()?;
+        if let Some(i) = self
+            .faces
+            .iter()
+            .position(|f| same(f) && f.coords == face.coords)
+        {
+            return Some(i);
+        }
         self.faces.push(face);
         Some(self.faces.len() - 1)
     }
@@ -247,48 +311,125 @@ impl Fonts {
         if let Some(i) = self.styles[style.index()] {
             return i;
         }
-        let i = self.search(style, None).or(self.styles[0]).unwrap_or(0);
+        let i = self
+            .search(style, None, false)
+            .or(self.styles[0])
+            .unwrap_or(0);
         self.styles[style.index()] = Some(i);
         i
     }
 
-    /// Picks the face and glyph for a character; glyph 0 is the "missing" box.
-    fn find(&mut self, c: char, style: Style) -> (usize, u16) {
+    /// Picks the face for a character. `emoji` prefers a colour picture.
+    fn find(&mut self, c: char, style: Style, emoji: bool) -> usize {
         let main = self.style_face(style);
-        let glyph = self.faces[main].glyph(c);
-        if glyph != 0 && !is_emoji(c) {
-            return (main, glyph);
+        if !emoji && self.faces[main].glyph(c) != 0 {
+            return main;
         }
-        let face = match self.fallback.get(&(c, style)) {
-            Some(&face) => face,
-            None => {
-                let face = self
-                    .search(style, Some(c))
-                    .filter(|&i| self.faces[i].glyph(c) != 0);
-                self.fallback.insert((c, style), face);
-                face
-            }
-        };
-        face.map_or((main, glyph), |i| (i, self.faces[i].glyph(c)))
+        if let Some(&face) = self.fallback.get(&(c, style, emoji)) {
+            return face.unwrap_or(main);
+        }
+        let found = self.search(style, Some(c), emoji);
+        let face = found.filter(|&i| self.faces[i].glyph(c) != 0);
+        self.fallback.insert((c, style, emoji), face);
+        face.unwrap_or(main)
     }
 
-    /// Draws a character that may take up `cells` cells.
-    pub fn draw(&mut self, c: char, style: Style, cells: i32) -> Option<Bitmap> {
-        let (face, glyph) = self.find(c, style);
+    /// Turns text into glyphs. `text` is either a run of ASCII, one character a
+    /// cell, or a single symbol that takes up `cells` cells.
+    pub fn shape(&mut self, text: &str, style: Style, cells: u8) -> Vec<Placed> {
+        let Some(first) = text.chars().next() else {
+            return Vec::new();
+        };
+        let ascii = text.is_ascii();
+        let emoji = !text.contains('\u{fe0e}')
+            && (is_emoji(first) || text.contains(['\u{fe0f}', '\u{20e3}', '\u{200d}']));
+        let face = self.find(first, style, emoji);
         // Imitate bold and italic if the family has no such face.
         let regular = self.styles[0] == Some(face);
-        let (bold, italic) = (style.bold && regular, style.italic && regular);
-        let limit = self.metrics.cell_w * cells;
-
-        let image = self.render(face, glyph, self.px, bold, italic)?;
-        let too_wide = image.content == Content::Color && image.placement.width as i32 > limit;
-        let mut image = if too_wide {
-            let px = self.px * limit as f32 / image.placement.width as f32;
-            self.render(face, glyph, px, bold, italic)?
-        } else {
-            image
+        let id = GlyphId {
+            face: face as u16,
+            glyph: 0,
+            bold: style.bold && regular,
+            italic: style.italic && regular,
+            cells: if self.styles.contains(&Some(face)) {
+                0
+            } else {
+                cells
+            },
+            scale: 100,
         };
+
+        let script = match first.script() {
+            Script::Common | Script::Inherited | Script::Unknown => Script::Latin,
+            script => script,
+        };
+        let features = self
+            .features
+            .iter()
+            .map(|(tag, value)| (tag.as_str(), *value));
+        let mut shaper = self
+            .shaper
+            .builder(self.faces[face].font())
+            .script(script)
+            .size(self.px)
+            .normalized_coords(&self.faces[face].coords)
+            .features(features)
+            .build();
+        // Which font to use is settled, and the selectors that ask for a picture
+        // or for text would only keep glyphs from combining.
+        let selector = ['\u{fe0e}', '\u{fe0f}'];
+        if text.contains(selector) {
+            shaper.add_str(&text.replace(selector, ""));
+        } else {
+            shaper.add_str(text);
+        }
+        let mut out: Vec<Placed> = Vec::new();
+        let mut pen = 0.0;
+        shaper.shape_with(|cluster| {
+            // Every ASCII character sits in its own cell, whatever its advance.
+            let mut cell = 0;
+            if ascii {
+                cell = cluster.source.start as usize;
+                pen = 0.0;
+            }
+            for g in cluster.glyphs {
+                let id = GlyphId { glyph: g.id, ..id };
+                out.push(Placed {
+                    id,
+                    cell,
+                    x: pen + g.x,
+                    y: g.y,
+                });
+                pen += g.advance;
+            }
+        });
+        if emoji || out.iter().all(|g| g.id.glyph == 0) && !ascii {
+            // Parts the font can't combine would pile up, as would the boxes for
+            // characters no font has; show one.
+            out.truncate(1);
+        } else if out.len() > 1 && id.cells > 0 {
+            let limit = (self.metrics.cell_w * id.cells as i32) as f32;
+            let scale = (limit / pen * 100.0).clamp(20.0, 100.0) as u8;
+            for glyph in &mut out {
+                glyph.id.cells = 0;
+                glyph.id.scale = scale;
+                glyph.x *= scale as f32 / 100.0;
+                glyph.y *= scale as f32 / 100.0;
+            }
+        }
+        out
+    }
+
+    /// Draws a glyph.
+    pub fn draw(&mut self, id: GlyphId) -> Option<Bitmap> {
+        let limit = self.metrics.cell_w * id.cells.max(1) as i32;
+        let mut image = self.render(id, self.px * id.scale as f32 / 100.0)?;
         let color = image.content == Content::Color;
+        let width = image.placement.width as i32;
+        // Symbols from other fonts are often too large for the cell.
+        if width > limit && (color || id.cells > 0) {
+            image = self.render(id, self.px * limit as f32 / width as f32)?;
+        }
         if color {
             // Centre emoji in the cell; their baselines don't match the text.
             let p = &mut image.placement;
@@ -305,33 +446,32 @@ impl Fonts {
         })
     }
 
-    fn render(
-        &mut self,
-        face: usize,
-        glyph: u16,
-        px: f32,
-        bold: bool,
-        italic: bool,
-    ) -> Option<Image> {
-        let font = self.faces[face].font();
-        let mut scaler = self.context.builder(font).size(px).hint(true).build();
+    fn render(&mut self, id: GlyphId, px: f32) -> Option<Image> {
+        let face = &self.faces[id.face as usize];
+        let mut scaler = self
+            .context
+            .builder(face.font())
+            .size(px)
+            .normalized_coords(&face.coords)
+            .hint(true)
+            .build();
         let mut render = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Outline,
         ]);
         render.format(Format::Alpha);
-        if bold {
+        if id.bold {
             render.embolden(px / 40.0);
         }
-        if italic {
+        if id.italic {
             render.transform(Some(Transform::skew(
                 Angle::from_degrees(14.0),
                 Angle::ZERO,
             )));
         }
         render
-            .render(&mut scaler, glyph)
+            .render(&mut scaler, id.glyph)
             .filter(|i| i.placement.width > 0 && i.placement.height > 0)
     }
 }
@@ -339,4 +479,74 @@ impl Fonts {
 /// Characters normally shown as colour pictures.
 fn is_emoji(c: char) -> bool {
     matches!(c, '\u{1f300}'..='\u{1faff}' | '\u{1f000}'..='\u{1f0ff}' | '\u{1f1e6}'..='\u{1f1ff}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Nix sandbox has no fonts installed, which leaves nothing to test.
+    fn fonts(config: config::Font) -> Option<Fonts> {
+        Fonts::new(&config, 16.0).ok()
+    }
+
+    #[test]
+    fn ascii_glyphs_stay_in_their_cells() {
+        let Some(mut fonts) = fonts(config::Font::default()) else {
+            return;
+        };
+        let glyphs = fonts.shape("abc", Style::default(), 1);
+        assert_eq!(glyphs.iter().map(|g| g.cell).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(glyphs.iter().all(|g| g.x.abs() < 1.0));
+        assert!(fonts.draw(glyphs[0].id).is_some());
+        assert!(fonts.shape("", Style::default(), 1).is_empty());
+    }
+
+    #[test]
+    fn line_height_scales_the_cell() {
+        let Some(normal) = fonts(config::Font::default()) else {
+            return;
+        };
+        let tall = config::Font {
+            line_height: 2.0,
+            ..config::Font::default()
+        };
+        let tall = fonts(tall).unwrap().metrics();
+        let normal = normal.metrics();
+        assert!((tall.cell_h - 2 * normal.cell_h).abs() <= 1);
+        assert_eq!(tall.cell_w, normal.cell_w);
+        assert!(tall.baseline > normal.baseline && tall.underline_y < tall.cell_h);
+    }
+
+    #[test]
+    fn combined_emoji_become_one_glyph() {
+        let Some(mut fonts) = fonts(config::Font::default()) else {
+            return;
+        };
+        let face = fonts.find('🙂', Style::default(), true);
+        if fonts.faces[face].glyph('🙂') == 0 {
+            return; // no emoji font
+        }
+        let keycap = fonts.shape("1\u{fe0f}\u{20e3}", Style::default(), 2);
+        let digit = fonts.shape("1", Style::default(), 1);
+        assert_eq!(keycap.len(), 1);
+        assert_ne!(keycap[0].id, digit[0].id);
+        assert_eq!(
+            fonts
+                .shape("👨\u{200d}👩\u{200d}👧", Style::default(), 2)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn symbols_of_several_glyphs_fit_their_cells() {
+        let Some(mut fonts) = fonts(config::Font::default()) else {
+            return;
+        };
+        let limit = fonts.metrics().cell_w as f32;
+        for glyph in fonts.shape("स्ते", Style::default(), 1) {
+            assert!(glyph.x < limit, "{glyph:?}");
+        }
+    }
 }

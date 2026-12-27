@@ -1,0 +1,101 @@
+# Cinder configuration.
+#
+# Every option is listed with its default. Remove the "#" in front of an option
+# to change it. Changes apply as soon as you save, without restarting.
+# Full documentation: https://github.com/audixdev/cinder/blob/main/docs/config.md
+
+# Colours: a file name from the themes folder next to this file, without
+# ".toml", or a built-in theme: cinder, cinder-light, gruvbox-dark, nord,
+# catppuccin-mocha, dracula.
+#theme = "cinder"
+
+[font]
+#family = "monospace"
+# In points.
+#size = 11.0
+# Height of a line, relative to what the font asks for.
+#line_height = 1.0
+#ligatures = true
+# OpenType features to turn on, or off with a minus: ["ss01", "-calt"].
+#features = []
+
+[window]
+# Size of a new window, in characters.
+#columns = 100
+#rows = 30
+# Space around the text, in pixels.
+#padding_x = 6
+#padding_y = 6
+# From 0.0 (invisible) to 1.0 (solid).
+#opacity = 1.0
+# Blur what is behind a see-through window, if the compositor can.
+#blur = false
+# Title bar and borders.
+#decorations = true
+# PNG, JPEG or WebP. "~" and paths relative to this file work.
+#background_image = ""
+# How strongly the image shows over the background colour.
+#background_image_opacity = 0.3
+# cover, contain, stretch, center or tile.
+#background_image_fit = "cover"
+# Ask for attention when a program rings the bell in an unfocused window.
+#urgent_on_bell = true
+
+[cursor]
+# block, bar or underline. Programs can ask for another one.
+#shape = "block"
+#blink = false
+# In milliseconds.
+#blink_interval = 530
+
+[scrollback]
+#lines = 10000
+# Lines moved by one notch of the mouse wheel.
+#wheel_lines = 3
+
+[shell]
+# Empty means your login shell, from $SHELL.
+#program = ""
+#args = []
+# Empty means where Cinder was started.
+#working_directory = ""
+# If this has no terminfo entry on your system, xterm-256color is used.
+#term = "xterm-cinder"
+
+# Extra environment variables for the shell.
+[shell.env]
+#EDITOR = "nvim"
+
+[mouse]
+# Selecting always fills the primary selection; this adds the clipboard.
+#copy_on_select = false
+#hide_when_typing = false
+# Hold this and click to open a link: ctrl, shift, alt, super or none.
+#link_modifier = "ctrl"
+#link_opener = "xdg-open"
+# Characters that end a word when double-clicking.
+#word_separators = " \t,;│`|\"'()[]{}<>"
+
+# Whether programs may use the clipboard, for example over SSH.
+[clipboard]
+#allow_write = true
+#allow_read = false
+
+# Key = action. These come on top of the defaults; "none" removes a default.
+[keybindings]
+#"ctrl+shift+c" = "copy"
+#"ctrl+shift+v" = "paste"
+#"shift+insert" = "paste_primary"
+#"shift+pageup" = "scroll_page_up"
+#"shift+pagedown" = "scroll_page_down"
+#"shift+home" = "scroll_to_top"
+#"shift+end" = "scroll_to_bottom"
+#"ctrl+shift+up" = "scroll_line_up"
+#"ctrl+shift+down" = "scroll_line_down"
+#"ctrl+plus" = "increase_font_size"
+#"ctrl+equal" = "increase_font_size"
+#"ctrl+minus" = "decrease_font_size"
+#"ctrl+0" = "reset_font_size"
+#"ctrl+shift+n" = "new_window"
+#"ctrl+shift+r" = "reload_config"
+#"f11" = "toggle_fullscreen"

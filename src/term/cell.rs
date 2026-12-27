@@ -1,5 +1,7 @@
 //! One character cell. Kept at 16 bytes, since scrollback stores many.
 
+use std::sync::Arc;
+
 /// A colour as the program asked for it, resolved against the palette on draw.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Color(u32);
@@ -54,6 +56,8 @@ pub mod flag {
     pub const UNDERLINE_SHIFT: u16 = 10;
     /// Underline style: 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
     pub const UNDERLINE: u16 = 7 << UNDERLINE_SHIFT;
+    /// Only set in frames, never in stored cells.
+    pub const SELECTED: u16 = 1 << 13;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +66,23 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub flags: u16,
+    /// Index into the row's `extras`, plus one; 0 for none.
+    pub extra: u16,
+}
+
+/// What few cells need, stored beside the row to keep cells small.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Extra {
+    /// Characters drawn together with the cell's own: accents, emoji parts.
+    pub joined: String,
+    pub link: Option<Arc<Link>>,
+    pub underline: Color,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub struct Link {
+    pub id: String,
+    pub uri: String,
 }
 
 impl Cell {
@@ -70,6 +91,7 @@ impl Cell {
         fg: Color::DEFAULT,
         bg: Color::DEFAULT,
         flags: 0,
+        extra: 0,
     };
 
     pub fn has(&self, flags: u16) -> bool {
@@ -89,25 +111,31 @@ impl Cell {
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     pub cells: Vec<Cell>,
-    /// The line continues on the next row.
-    pub wrapped: bool,
+    pub extras: Vec<Extra>,
     /// Every cell from here on is `Cell::BLANK`. Lets scrolling skip the unused
     /// end of short lines, which is most of the work on wide windows.
     pub used: usize,
+    /// The line continues on the next row.
+    pub wrapped: bool,
 }
 
 impl Row {
     pub fn new(cols: usize) -> Self {
         Row {
             cells: vec![Cell::BLANK; cols],
-            wrapped: false,
-            used: 0,
+            ..Row::default()
         }
     }
 
     pub fn resize(&mut self, cols: usize) {
         self.cells.resize(cols, Cell::BLANK);
         self.used = self.used.min(cols);
+    }
+
+    pub fn clear(&mut self, blank: Cell) {
+        self.fill(0, self.cells.len(), blank);
+        self.extras.clear();
+        self.wrapped = false;
     }
 
     /// Fills part of the row.
@@ -132,5 +160,43 @@ impl Row {
             .iter()
             .rposition(|c| !c.is_blank())
             .map_or(0, |i| i + 1)
+    }
+
+    pub fn extra(&self, cell: &Cell) -> Option<&Extra> {
+        self.extras.get((cell.extra as usize).wrapping_sub(1))
+    }
+
+    /// Stores an extra and returns the value for `Cell::extra`. Neighbouring
+    /// cells usually share one, so only the latest is checked for a match.
+    pub fn add_extra(&mut self, extra: Extra) -> u16 {
+        if self.extras.last() != Some(&extra) {
+            if self.extras.len() > 2 * self.cells.len() + 64 {
+                self.drop_unused_extras();
+            }
+            self.extras.push(extra);
+        }
+        u16::try_from(self.extras.len()).unwrap_or(0)
+    }
+
+    fn drop_unused_extras(&mut self) {
+        let old = std::mem::take(&mut self.extras);
+        for cell in &mut self.cells {
+            if let Some(extra) = old.get((cell.extra as usize).wrapping_sub(1)) {
+                if self.extras.last() != Some(extra) {
+                    self.extras.push(extra.clone());
+                }
+                cell.extra = self.extras.len() as u16;
+            }
+        }
+    }
+
+    /// Adds a cell's text to `out`; nothing for the second half of wide ones.
+    pub fn push_text(&self, cell: &Cell, out: &mut String) {
+        if !cell.has(flag::SPACER | flag::WRAP_SPACER) {
+            out.push(cell.ch);
+            if let Some(extra) = self.extra(cell) {
+                out.push_str(&extra.joined);
+            }
+        }
     }
 }

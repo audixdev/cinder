@@ -1,13 +1,18 @@
 //! Escape sequence handling, on top of the `vte` tokenizer.
 
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use vte::{Params, ParamsIter, Perform};
 
-use super::cell::{Cell, Color, flag};
-use super::{CursorShape, Term};
+use super::cell::{Cell, Color, ColorKind, Extra, Link, flag};
+use super::{Cursor, CursorShape, Term};
 use crate::color::Rgb;
 
 /// Limits the title a program can make us keep and pass to the compositor.
 const MAX_TITLE: usize = 1024;
+const MAX_DCS: usize = 4096;
 
 impl Perform for Term {
     fn print(&mut self, c: char) {
@@ -16,7 +21,7 @@ impl Perform for Term {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            0x07 => self.bell = true,
+            0x07 => self.events.bell = true,
             0x08 => self.goto_col(self.cursor.x.saturating_sub(1)),
             b'\t' => self.tab(1),
             b'\n' | 0x0b | 0x0c => {
@@ -32,7 +37,12 @@ impl Perform for Term {
         }
     }
 
+    fn terminated(&self) -> bool {
+        self.sequence_done
+    }
+
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.sequence_done = true;
         if ignore {
             return;
         }
@@ -54,15 +64,10 @@ impl Perform for Term {
             ([b')'], set) => self.cursor.line_drawing[1] = set == b'0',
             ([b'#'], b'8') => {
                 for row in &mut self.grid {
-                    row.fill(
-                        0,
-                        row.cells.len(),
-                        Cell {
-                            ch: 'E',
-                            ..Cell::BLANK
-                        },
-                    );
-                    row.wrapped = false;
+                    row.clear(Cell {
+                        ch: 'E',
+                        ..Cell::BLANK
+                    });
                 }
                 self.top = 0;
                 self.bottom = self.size.rows - 1;
@@ -73,6 +78,7 @@ impl Perform for Term {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.sequence_done = true;
         if ignore {
             return;
         }
@@ -170,11 +176,14 @@ impl Perform for Term {
                 ));
             }
             ([b' '], 'q') => {
-                self.cursor_shape = match raw(0) {
-                    3 | 4 => CursorShape::Underline,
-                    5 | 6 => CursorShape::Bar,
-                    _ => CursorShape::Block,
-                }
+                let style = raw(0);
+                self.cursor_shape = match style {
+                    1 | 2 => Some(CursorShape::Block),
+                    3 | 4 => Some(CursorShape::Underline),
+                    5 | 6 => Some(CursorShape::Bar),
+                    _ => None,
+                };
+                self.cursor_blink = (1..=6).contains(&style).then_some(style % 2 == 1);
             }
             ([], 'r') => {
                 let bottom = match raw(1) as usize {
@@ -207,6 +216,8 @@ impl Perform for Term {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        // Otherwise the backslash of the terminator is still to come.
+        self.sequence_done = bell_terminated;
         let text = |i: usize| params.get(i).and_then(|p| std::str::from_utf8(p).ok());
         let Some(command) = text(0) else { return };
         let end = if bell_terminated { "\x07" } else { "\x1b\\" };
@@ -234,6 +245,34 @@ impl Perform for Term {
                     } else if let Some(c) = Rgb::parse(spec) {
                         self.palette.indexed[i as usize] = c;
                     }
+                }
+            }
+            "8" => {
+                let id = text(1)
+                    .unwrap_or_default()
+                    .split(':')
+                    .find_map(|p| p.strip_prefix("id="));
+                let uri = params[2.min(params.len())..].join(&b';');
+                let uri = String::from_utf8_lossy(&uri);
+                let link = (!uri.is_empty() && uri.len() <= MAX_DCS).then(|| {
+                    Arc::new(Link {
+                        id: id.unwrap_or_default().into(),
+                        uri: uri.into_owned(),
+                    })
+                });
+                change_extra(&mut self.cursor.extra, |e| e.link = link);
+            }
+            "52" => {
+                let primary = matches!(text(1), Some("p" | "s"));
+                match params.get(2).copied() {
+                    Some(b"?") => self.events.paste_request = Some(primary),
+                    Some(data) => {
+                        if let Ok(data) = BASE64.decode(data) {
+                            let data = String::from_utf8_lossy(&data).into_owned();
+                            self.events.copy.push((primary, data));
+                        }
+                    }
+                    None => {}
                 }
             }
             "10" | "11" | "12" => {
@@ -270,11 +309,119 @@ impl Perform for Term {
             _ => {}
         }
     }
+
+    fn hook(&mut self, _: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        // Only requests for settings (DECRQSS) and terminfo (XTGETTCAP).
+        self.dcs = match (intermediates, action) {
+            ([kind @ (b'$' | b'+')], 'q') if !ignore => Some((*kind, Vec::new())),
+            _ => None,
+        };
+    }
+
+    fn put(&mut self, byte: u8) {
+        if let Some((_, data)) = &mut self.dcs
+            && data.len() < MAX_DCS
+        {
+            data.push(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        match self.dcs.take() {
+            Some((b'$', data)) => self.report_setting(&data),
+            Some((_, data)) => {
+                for name in data.split(|b| *b == b';') {
+                    self.report_capability(name);
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 impl Term {
-    fn reply(&mut self, s: &str) {
+    pub(super) fn reply(&mut self, s: &str) {
         self.replies.extend_from_slice(s.as_bytes());
+    }
+
+    fn report_setting(&mut self, name: &[u8]) {
+        let value = match name {
+            b"m" => self.describe_attributes(),
+            b"r" => format!("{};{}", self.top + 1, self.bottom + 1),
+            b" q" => {
+                let shape = match self.cursor_shape {
+                    None => 0,
+                    Some(CursorShape::Block) => 2,
+                    Some(CursorShape::Underline) => 4,
+                    Some(CursorShape::Bar) => 6,
+                };
+                let steady = self.cursor_blink != Some(true);
+                format!(
+                    "{}",
+                    if steady || shape == 0 {
+                        shape
+                    } else {
+                        shape - 1
+                    }
+                )
+            }
+            _ => return self.reply("\x1bP0$r\x1b\\"),
+        };
+        let name = String::from_utf8_lossy(name).into_owned();
+        self.reply(&format!("\x1bP1$r{value}{name}\x1b\\"));
+    }
+
+    fn describe_attributes(&self) -> String {
+        let pen = &self.cursor.pen;
+        let mut out = String::from("0");
+        for (flag, code) in [
+            (flag::BOLD, "1"),
+            (flag::DIM, "2"),
+            (flag::ITALIC, "3"),
+            (flag::BLINK, "5"),
+            (flag::REVERSE, "7"),
+            (flag::HIDDEN, "8"),
+            (flag::STRIKE, "9"),
+        ] {
+            if pen.has(flag) {
+                out += ";";
+                out += code;
+            }
+        }
+        if pen.underline() > 0 {
+            out += &format!(";4:{}", pen.underline());
+        }
+        for (color, code) in [(pen.fg, 38), (pen.bg, 48)] {
+            match color.kind() {
+                ColorKind::Default => {}
+                ColorKind::Indexed(i) => out += &format!(";{code}:5:{i}"),
+                ColorKind::Rgb(r, g, b) => out += &format!(";{code}:2::{r}:{g}:{b}"),
+            }
+        }
+        out
+    }
+
+    /// Answers a terminfo query; names and values travel in hexadecimal.
+    fn report_capability(&mut self, name: &[u8]) {
+        let decoded: Option<Vec<u8>> = name
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect();
+        let value = match decoded.as_deref() {
+            Some(b"TN" | b"name") => "xterm-cinder",
+            Some(b"Co" | b"colors") => "256",
+            Some(b"RGB") => "8/8/8",
+            Some(b"Ms") => "\x1b]52;%p1%s;%p2%s\x07",
+            Some(b"Smulx") => "\x1b[4:%p1%dm",
+            Some(b"Ss") => "\x1b[%p1%d q",
+            Some(b"Se") => "\x1b[0 q",
+            Some(b"Tc" | b"Su") => "",
+            _ => return self.reply("\x1bP0+r\x1b\\"),
+        };
+        let name = String::from_utf8_lossy(name).into_owned();
+        let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+        let equals = if hex.is_empty() { "" } else { "=" };
+        self.reply(&format!("\x1bP1+r{name}{equals}{hex}\x1b\\"));
     }
 
     fn report_cursor(&mut self, prefix: &str) {
@@ -300,10 +447,12 @@ impl Term {
                 m.autowrap = on;
                 self.cursor.pending_wrap &= on;
             }
+            12 => self.cursor_blink = Some(on),
             25 => m.show_cursor = on,
             9 | 1000 | 1002 | 1003 => m.mouse = if on { mode } else { 0 },
             1004 => m.focus_events = on,
             1006 => m.mouse_sgr = on,
+            1016 => m.mouse_pixels = on,
             1007 => m.alternate_scroll = on,
             2004 => m.bracketed_paste = on,
             2026 => self.set_sync(on),
@@ -332,6 +481,10 @@ impl Term {
 
     /// Answer to a mode query: 0 unknown, 1 set, 2 reset.
     fn private_mode_state(&self, mode: u16) -> u8 {
+        if mode == 2027 {
+            // Joining characters into symbols can't be turned off.
+            return 3;
+        }
         let m = &self.modes;
         mode_state(match mode {
             1 => m.app_cursor,
@@ -342,6 +495,8 @@ impl Term {
             9 | 1000 | 1002 | 1003 => m.mouse == mode,
             1004 => m.focus_events,
             1006 => m.mouse_sgr,
+            1016 => m.mouse_pixels,
+            12 => self.cursor_blink == Some(true),
             1007 => m.alternate_scroll,
             2004 => m.bracketed_paste,
             2026 => self.sync_since.is_some(),
@@ -351,11 +506,14 @@ impl Term {
     }
 
     fn set_attributes(&mut self, params: &Params) {
-        let pen = &mut self.cursor.pen;
+        let Cursor { pen, extra, .. } = &mut self.cursor;
         let mut iter = params.iter();
         while let Some(p) = iter.next() {
             match p[0] {
-                0 => *pen = Cell::BLANK,
+                0 => {
+                    *pen = Cell::BLANK;
+                    change_extra(extra, |e| e.underline = Color::DEFAULT);
+                }
                 1 => pen.flags |= flag::BOLD,
                 2 => pen.flags |= flag::DIM,
                 3 => pen.flags |= flag::ITALIC,
@@ -381,14 +539,24 @@ impl Term {
                 c @ 40..=47 => pen.bg = Color::indexed(c as u8 - 40),
                 48 => pen.bg = extended_color(p, &mut iter).unwrap_or(pen.bg),
                 49 => pen.bg = Color::DEFAULT,
-                // Underline colour: read past it, so its numbers aren't styles.
-                58 => drop(extended_color(p, &mut iter)),
+                58 => {
+                    if let Some(color) = extended_color(p, &mut iter) {
+                        change_extra(extra, |e| e.underline = color);
+                    }
+                }
+                59 => change_extra(extra, |e| e.underline = Color::DEFAULT),
                 c @ 90..=97 => pen.fg = Color::indexed(c as u8 - 82),
                 c @ 100..=107 => pen.bg = Color::indexed(c as u8 - 92),
                 _ => {}
             }
         }
     }
+}
+
+fn change_extra(extra: &mut Option<Box<Extra>>, change: impl FnOnce(&mut Extra)) {
+    let mut new = extra.take().unwrap_or_default();
+    change(&mut new);
+    *extra = (*new != Extra::default()).then_some(new);
 }
 
 fn mode_state(on: bool) -> u8 {

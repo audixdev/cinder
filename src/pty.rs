@@ -15,15 +15,17 @@ use rustix::process::{Pid, PidfdFlags, ioctl_tiocsctty, pidfd_open, setsid};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
 
-use crate::term::{Size, Term};
+use crate::term::{Size, Stream, Term};
 
 /// Output parsed in one go before the renderer gets a turn at the lock.
 const BATCH: usize = 64 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     /// The screen changed.
     Redraw,
+    /// There is something in `Term::take_events`.
+    News,
     /// The shell exited.
     Exit,
 }
@@ -31,7 +33,8 @@ pub enum Event {
 pub struct Shell {
     pub command: Vec<String>,
     pub working_directory: Option<PathBuf>,
-    pub term: String,
+    /// Added to the environment, TERM included.
+    pub env: Vec<(String, String)>,
 }
 
 /// State shared between the window and the reader thread.
@@ -40,6 +43,8 @@ pub struct Session {
     /// The window wants the lock; the reader lets it go first.
     waiting: AtomicBool,
     redraw_sent: AtomicBool,
+    news_sent: AtomicBool,
+    pid: i32,
     outgoing: Mutex<Vec<u8>>,
     wake: OwnedFd,
     master: OwnedFd,
@@ -58,6 +63,16 @@ impl Session {
     /// Call before drawing, so that later output asks for another redraw.
     pub fn redraw_started(&self) {
         self.redraw_sent.store(false, Ordering::Release);
+    }
+
+    /// Call before taking events, so that later ones are announced again.
+    pub fn news_started(&self) {
+        self.news_sent.store(false, Ordering::Release);
+    }
+
+    /// The folder the shell is in right now.
+    pub fn working_directory(&self) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/cwd", self.pid)).ok()
     }
 
     /// Queues input for the program. Never blocks, however large.
@@ -120,6 +135,8 @@ pub fn spawn(
         term: Mutex::new(term),
         waiting: AtomicBool::new(false),
         redraw_sent: AtomicBool::new(false),
+        news_sent: AtomicBool::new(false),
+        pid: pid.as_raw_nonzero().get(),
         outgoing: Mutex::new(Vec::new()),
         wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
         master,
@@ -136,19 +153,24 @@ pub fn spawn(
     Ok(session)
 }
 
+/// The user's login shell.
+pub fn default_shell() -> String {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    shell.unwrap_or_else(|| "/bin/sh".into())
+}
+
 fn start(shell: &Shell, slave: OwnedFd) -> io::Result<Child> {
-    let default = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
-    let default = default.unwrap_or_else(|| "/bin/sh".into());
+    let default = default_shell();
     let (program, args) = match shell.command.split_first() {
         Some((program, args)) => (program, args),
         None => (&default, &[][..]),
     };
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env("TERM", &shell.term)
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "cinder")
         .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"))
+        .envs(shell.env.iter().map(|(k, v)| (k, v)))
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
@@ -174,6 +196,20 @@ fn start(shell: &Shell, slave: OwnedFd) -> io::Result<Child> {
     // SAFETY: only async-signal-safe system calls between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
+            // Whoever started Cinder may have had signals ignored or blocked,
+            // which programs inherit; Ctrl+C would do nothing.
+            for signal in [
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGHUP,
+                libc::SIGTERM,
+                libc::SIGCHLD,
+            ] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            let mut none = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             setsid()?;
             ioctl_tiocsctty(rustix::stdio::stdin())?;
             Ok(())
@@ -189,7 +225,7 @@ fn read_loop(
     mut child: Child,
     notify: &impl Fn(Event),
 ) -> io::Result<()> {
-    let mut parser = vte::Parser::new();
+    let mut stream = Stream::default();
     let mut buf = vec![0u8; BATCH];
     // Set while a synchronized update holds back drawing.
     let mut sync_left: Option<Duration> = None;
@@ -261,14 +297,18 @@ fn read_loop(
                     std::thread::sleep(Duration::from_micros(20));
                 }
                 let mut term = session.term.lock().unwrap_or_else(|e| e.into_inner());
-                parser.advance(&mut *term, &buf[..len]);
+                stream.advance(&mut term, &buf[..len]);
                 let replies = term.take_replies();
                 sync_left = term.sync_remaining();
                 let drawable = term.drawable();
+                let news = term.has_events();
                 drop(term);
                 session.write(&replies);
                 if drawable {
                     redraw();
+                }
+                if news && !session.news_sent.swap(true, Ordering::AcqRel) {
+                    notify(Event::News);
                 }
             }
             // After the shell exits, keep reading until its output runs out.
@@ -301,7 +341,7 @@ mod tests {
         let shell = Shell {
             command: command.iter().map(|s| s.to_string()).collect(),
             working_directory: Some("/".into()),
-            term: "xterm-256color".into(),
+            env: vec![("TERM".into(), "xterm-256color".into())],
         };
         let size = Size {
             cols: 40,
@@ -315,7 +355,7 @@ mod tests {
         })
         .unwrap();
         session.write(input);
-        while let Event::Redraw = rx.recv_timeout(Duration::from_secs(20)).expect("no exit") {
+        while rx.recv_timeout(Duration::from_secs(20)).expect("no exit") != Event::Exit {
             session.redraw_started();
         }
         session.term().visible_text()
@@ -360,7 +400,7 @@ mod tests {
         let shell = Shell {
             command: vec!["/no/such/program".into()],
             working_directory: None,
-            term: String::new(),
+            env: Vec::new(),
         };
         let term = Term::new(
             Size {

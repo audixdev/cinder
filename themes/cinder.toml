@@ -1,0 +1,27 @@
+# The default: warm ash on soot.
+
+foreground = "#e8dfd6"
+background = "#171412"
+cursor = "#ff8a4c"
+cursor_text = "#171412"
+selection_background = "#4a3b32"
+
+[normal]
+black = "#2a2522"
+red = "#e5534b"
+green = "#8fb573"
+yellow = "#e8b45a"
+blue = "#6c9fd4"
+magenta = "#c58ac9"
+cyan = "#6fb8b0"
+white = "#cfc4b9"
+
+[bright]
+black = "#6b615a"
+red = "#ff7a6e"
+green = "#a9d08a"
+yellow = "#ffcc73"
+blue = "#8bbcf0"
+magenta = "#dea6e2"
+cyan = "#8ad3ca"
+white = "#f7efe7"

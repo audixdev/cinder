@@ -42,13 +42,22 @@ impl GlWindow {
         let display = unsafe { Display::new(raw_display, preference)? };
 
         let template = ConfigTemplateBuilder::new()
-            .with_alpha_size(0)
+            .with_alpha_size(8)
+            .with_transparency(true)
             .with_depth_size(0)
             .with_stencil_size(0)
             .build();
         // SAFETY: the template refers to no native window.
-        let config = unsafe { display.find_configs(template)? }
-            .next()
+        let config = unsafe { display.find_configs(template)? }.next();
+        // Without a see-through format, make do with any.
+        let any = ConfigTemplateBuilder::new()
+            .with_alpha_size(0)
+            .with_depth_size(0)
+            .with_stencil_size(0)
+            .build();
+        // SAFETY: as above.
+        let config = config
+            .or_else(|| unsafe { display.find_configs(any) }.ok()?.next())
             .ok_or("the graphics driver offers no usable window format")?;
 
         let attributes = match config.x11_visual() {

@@ -1,0 +1,27 @@
+# The default, for bright rooms.
+
+foreground = "#3a332e"
+background = "#f9f4ee"
+cursor = "#d9622b"
+cursor_text = "#f9f4ee"
+selection_background = "#ecd9c8"
+
+[normal]
+black = "#3a332e"
+red = "#c23b34"
+green = "#5c7f3f"
+yellow = "#a87412"
+blue = "#3a6ea5"
+magenta = "#95539b"
+cyan = "#35807a"
+white = "#b8aca0"
+
+[bright]
+black = "#7a6e64"
+red = "#d9534b"
+green = "#6f964e"
+yellow = "#c48a1f"
+blue = "#4d84bf"
+magenta = "#ad6bb3"
+cyan = "#459790"
+white = "#2a2522"

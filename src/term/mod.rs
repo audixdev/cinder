@@ -2,20 +2,28 @@
 //! `parser.rs` turns escape sequences into calls on this.
 
 pub mod cell;
+pub mod graphics;
+pub mod links;
 mod parser;
 mod resize;
+pub mod selection;
+mod stream;
 #[cfg(test)]
 mod tests;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::color::Palette;
 use crate::config::Config;
-use cell::{Cell, Row, flag};
+use cell::{Cell, Extra, Row, flag};
+use graphics::{Graphics, Picture};
+use links::LinkHit;
 use resize::Pos;
+use selection::Selection;
+pub use stream::Stream;
 
 /// A program that starts a synchronized update and hangs must not freeze us.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
@@ -52,6 +60,8 @@ pub struct Modes {
     /// Mouse tracking mode: 0 (off), 9, 1000, 1002 or 1003.
     pub mouse: u16,
     pub mouse_sgr: bool,
+    /// Report the mouse in pixels rather than cells.
+    pub mouse_pixels: bool,
 }
 
 impl Default for Modes {
@@ -70,11 +80,12 @@ impl Default for Modes {
             bracketed_paste: false,
             mouse: 0,
             mouse_sgr: false,
+            mouse_pixels: false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Cursor {
     x: usize,
     y: usize,
@@ -82,6 +93,8 @@ struct Cursor {
     pending_wrap: bool,
     /// Colours and attributes for new text. Its `ch` is always a space.
     pen: Cell,
+    /// The link and underline colour for new text, if any.
+    extra: Option<Box<Extra>>,
     /// Whether G0 and G1 hold the line-drawing set, and which one is in use.
     line_drawing: [bool; 2],
     charset: usize,
@@ -95,6 +108,7 @@ impl Default for Cursor {
             y: 0,
             pending_wrap: false,
             pen: Cell::BLANK,
+            extra: None,
             line_drawing: [false; 2],
             charset: 0,
             origin: false,
@@ -108,9 +122,54 @@ pub struct Frame {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
-    pub cursor: Option<(usize, usize, CursorShape)>,
+    /// Extras of the cells that have them, by index into `cells`.
+    pub extras: Vec<(usize, Extra)>,
+    pub cursor: Option<(usize, usize)>,
+    /// Shape and blinking the program asked for.
+    pub cursor_shape: Option<CursorShape>,
+    pub cursor_blink: Option<bool>,
     pub palette: Option<Palette>,
     pub reverse_video: bool,
+    pub pictures: Vec<Picture>,
+    /// Images that must stay on the GPU, even if they are not in view.
+    pub images: Vec<u64>,
+}
+
+impl Frame {
+    /// Writes over what is on screen, one character a cell and wide ones two.
+    /// Returns the column after the text.
+    pub fn overlay(&mut self, x: usize, y: usize, text: &str, style: Cell) -> usize {
+        let start = x;
+        let mut x = x;
+        for ch in text.chars() {
+            let width = ch.width().unwrap_or(0);
+            if width == 0 || y >= self.rows || x + width > self.cols {
+                continue;
+            }
+            let at = y * self.cols + x;
+            self.cells[at] = Cell { ch, ..style };
+            if width == 2 {
+                self.cells[at].flags |= flag::WIDE;
+                self.cells[at + 1] = Cell { ch: ' ', ..style };
+                self.cells[at + 1].flags |= flag::SPACER;
+            }
+            x += width;
+        }
+        let covered = y * self.cols + start..y * self.cols + x;
+        self.extras.retain(|(i, _)| !covered.contains(i));
+        x
+    }
+}
+
+/// Things that happened which concern the window rather than the screen.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Events {
+    pub title: Option<String>,
+    pub bell: bool,
+    /// Text for the clipboard, or for the primary selection if true.
+    pub copy: Vec<(bool, String)>,
+    /// The program asks for the clipboard (or primary) contents.
+    pub paste_request: Option<bool>,
 }
 
 pub struct Term {
@@ -123,6 +182,8 @@ pub struct Term {
     history_limit: usize,
     /// Lines the view is scrolled up into the scrollback.
     view: usize,
+    /// Number of the line at the top of the screen, counted from the first ever.
+    scrolled: i64,
     cursor: Cursor,
     /// Saved cursors of the primary and alternate screens.
     saved: [Cursor; 2],
@@ -131,13 +192,22 @@ pub struct Term {
     bottom: usize,
     tabs: Vec<bool>,
     modes: Modes,
-    cursor_shape: CursorShape,
+    cursor_shape: Option<CursorShape>,
+    cursor_blink: Option<bool>,
     last_char: char,
     theme: Palette,
     palette: Palette,
     title: String,
-    title_changed: bool,
-    bell: bool,
+    events: Events,
+    graphics: Graphics,
+    selection: Option<Selection>,
+    word_separators: String,
+    /// The link to highlight.
+    hover: Option<LinkHit>,
+    /// Lets the stream know that `vte` finished a sequence.
+    sequence_done: bool,
+    /// A device control string being received: its kind and contents.
+    dcs: Option<(u8, Vec<u8>)>,
     sync_since: Option<Instant>,
     /// The screen as it was when the current synchronized update began.
     held: Option<Frame>,
@@ -157,21 +227,28 @@ impl Term {
             other: vec![Row::new(size.cols); size.rows],
             alt: false,
             history: VecDeque::new(),
-            history_limit: config.scrollback,
+            history_limit: config.scrollback.lines,
             view: 0,
+            scrolled: 0,
             cursor: Cursor::default(),
-            saved: [Cursor::default(); 2],
+            saved: Default::default(),
             top: 0,
             bottom: size.rows - 1,
             tabs: default_tabs(size.cols),
             modes: Modes::default(),
-            cursor_shape: CursorShape::Block,
+            cursor_shape: None,
+            cursor_blink: None,
             last_char: ' ',
             theme: config.palette.clone(),
             palette: config.palette.clone(),
             title: String::new(),
-            title_changed: false,
-            bell: false,
+            events: Events::default(),
+            graphics: Graphics::default(),
+            selection: None,
+            word_separators: config.mouse.word_separators.clone(),
+            hover: None,
+            sequence_done: false,
+            dcs: None,
             sync_since: None,
             held: None,
             replies: Vec::new(),
@@ -199,13 +276,45 @@ impl Term {
         std::mem::take(&mut self.replies)
     }
 
-    /// The new title, if it changed since the last call.
-    pub fn take_title(&mut self) -> Option<String> {
-        std::mem::take(&mut self.title_changed).then(|| self.title.clone())
+    pub fn take_events(&mut self) -> Events {
+        std::mem::take(&mut self.events)
     }
 
-    pub fn take_bell(&mut self) -> bool {
-        std::mem::take(&mut self.bell)
+    pub fn has_events(&self) -> bool {
+        self.events != Events::default()
+    }
+
+    pub fn graphics(&mut self) -> &mut Graphics {
+        &mut self.graphics
+    }
+
+    /// Applies settings that changed while running.
+    pub fn configure(&mut self, config: &Config) {
+        // Colours a program set itself are left alone.
+        let (old, new) = (&self.theme, &config.palette);
+        let swap = |now: &mut crate::color::Rgb, old, new| {
+            if *now == old {
+                *now = new;
+            }
+        };
+        swap(&mut self.palette.fg, old.fg, new.fg);
+        swap(&mut self.palette.bg, old.bg, new.bg);
+        swap(&mut self.palette.cursor, old.cursor, new.cursor);
+        for i in 0..256 {
+            swap(&mut self.palette.indexed[i], old.indexed[i], new.indexed[i]);
+        }
+        self.palette.cursor_text = new.cursor_text;
+        self.palette.selection_bg = new.selection_bg;
+        self.palette.selection_fg = new.selection_fg;
+        self.theme = new.clone();
+
+        self.word_separators
+            .clone_from(&config.mouse.word_separators);
+        self.history_limit = config.scrollback.lines;
+        let excess = self.history.len().saturating_sub(self.history_limit);
+        self.history.drain(..excess);
+        self.history.shrink_to(self.history_limit);
+        self.view = self.view.min(self.history.len());
     }
 
     /// How long drawing should still wait for a synchronized update to end.
@@ -244,6 +353,18 @@ impl Term {
 
     // ---- View and drawing ----
 
+    /// Highlights a link; returns whether anything changed.
+    pub fn set_hover(&mut self, hover: Option<LinkHit>) -> bool {
+        let changed = self.hover != hover;
+        self.hover = hover;
+        changed
+    }
+
+    /// Where the highlighted link leads.
+    pub fn hovered(&self) -> Option<&str> {
+        self.hover.as_ref().map(|h| h.uri.as_str())
+    }
+
     /// Moves the view; positive is up, into the scrollback.
     pub fn scroll_view(&mut self, lines: isize) {
         if !self.alt {
@@ -271,23 +392,62 @@ impl Term {
     }
 
     pub fn snapshot(&self, frame: &mut Frame) {
-        frame.cols = self.size.cols;
+        let cols = self.size.cols;
+        frame.cols = cols;
         frame.rows = self.size.rows;
         frame.cells.clear();
+        frame.extras.clear();
         for y in 0..self.size.rows {
-            frame.cells.extend_from_slice(&self.view_row(y).cells);
-            frame.cells.resize((y + 1) * self.size.cols, Cell::BLANK);
+            let row = self.view_row(y);
+            if !row.extras.is_empty() {
+                let start = frame.cells.len();
+                let extras = row.cells.iter().enumerate();
+                frame
+                    .extras
+                    .extend(extras.filter_map(|(x, c)| Some((start + x, row.extra(c)?.clone()))));
+            }
+            frame.cells.extend_from_slice(&row.cells);
+            frame.cells.resize((y + 1) * cols, Cell::BLANK);
         }
+
+        let top = self.scrolled - self.view as i64;
+        let mut mark = |line: i64, from: usize, to: usize, set: &dyn Fn(&mut Cell)| {
+            if let Ok(y) = usize::try_from(line - top)
+                && y < self.size.rows
+            {
+                frame.cells[y * cols + from.min(cols)..y * cols + to.min(cols)]
+                    .iter_mut()
+                    .for_each(set);
+            }
+        };
+        if let Some((start, end)) = self.selected_span() {
+            let last = end.0.min(top + self.size.rows as i64);
+            for line in start.0.max(top)..=last {
+                let from = if line == start.0 { start.1 } else { 0 };
+                let to = if line == end.0 { end.1 } else { cols };
+                if from < to {
+                    mark(line, from, to, &|c| c.flags |= flag::SELECTED);
+                }
+            }
+        }
+        for &(line, from, to) in self.hover.iter().flat_map(|h| &h.cells) {
+            mark(line, from, to, &|c| {
+                c.flags = c.flags & !flag::UNDERLINE | 1 << flag::UNDERLINE_SHIFT;
+            });
+        }
+
         let y = self.cursor.y + self.view;
-        frame.cursor = (self.modes.show_cursor && y < self.size.rows).then_some((
-            self.cursor.x,
-            y,
-            self.cursor_shape,
-        ));
+        let visible = self.modes.show_cursor && y < self.size.rows;
+        frame.cursor = visible.then_some((self.cursor.x, y));
+        frame.cursor_shape = self.cursor_shape;
+        frame.cursor_blink = self.cursor_blink;
         if frame.palette.as_ref() != Some(&self.palette) {
             frame.palette = Some(self.palette.clone());
         }
         frame.reverse_video = self.modes.reverse_video;
+        frame.pictures = self.pictures();
+        frame.images.clear();
+        frame.images.extend(self.graphics.uids());
     }
 
     /// Visible text with trailing blanks removed, one line per row.
@@ -295,11 +455,9 @@ impl Term {
         let mut out = String::new();
         for y in 0..self.size.rows {
             let row = self.view_row(y);
-            let text = row.cells[..row.occupied()]
-                .iter()
-                .filter(|c| !c.has(flag::SPACER | flag::WRAP_SPACER))
-                .map(|c| c.ch);
-            out.extend(text);
+            for cell in &row.cells[..row.occupied()] {
+                row.push_text(cell, &mut out);
+            }
             out.push('\n');
         }
         out.truncate(out.trim_end().len());
@@ -337,7 +495,8 @@ impl Term {
             y: cursor.y.min(primary.len() - 1),
             pending_wrap: cursor.pending_wrap,
         };
-        let new = resize::reflow(
+        let old_history = self.history.len() as i64;
+        let flowed = resize::reflow(
             &mut self.history,
             primary,
             old,
@@ -345,7 +504,15 @@ impl Term {
             rows,
             self.history_limit,
         );
+        let new = flowed.cursor;
         (cursor.x, cursor.y, cursor.pending_wrap) = (new.x, new.y, new.pending_wrap);
+        let scrolled = self.scrolled;
+        self.graphics.relocate(|line| {
+            let row = usize::try_from(line - scrolled + old_history).ok()?;
+            Some(scrolled + *flowed.moved.get(row)? as i64)
+        });
+        self.selection = None;
+        self.hover = None;
 
         alternate.resize_with(rows, || Row::new(cols));
         for row in alternate.iter_mut() {
@@ -365,31 +532,61 @@ impl Term {
 
     // ---- Writing text ----
 
-    fn put_char(&mut self, c: char) {
-        // Plain text in the middle of a line, which is nearly all output.
-        let cursor = &mut self.cursor;
-        if (' '..='~').contains(&c)
-            && !cursor.line_drawing[cursor.charset]
-            && !self.modes.insert
-            && !cursor.pending_wrap
-        {
-            let row = &mut self.grid[cursor.y];
-            let x = cursor.x;
-            if x + 1 < row.cells.len() && !row.cells[x].has(flag::WIDE | flag::SPACER) {
-                row.cells[x] = Cell {
-                    ch: c,
-                    ..cursor.pen
+    /// Writes a run of plain ASCII, a line's worth at a time.
+    fn print_ascii(&mut self, mut run: &[u8]) {
+        while let Some(&last) = run.last() {
+            if self.modes.insert || self.cursor.line_drawing[self.cursor.charset] {
+                run.iter().for_each(|b| self.put_char(*b as char));
+                return;
+            }
+            if self.cursor.pending_wrap {
+                self.wrap_line();
+            }
+            if self.selection.is_some() {
+                self.touch(self.cursor.y, self.cursor.y);
+            }
+            let cols = self.size.cols;
+            let x = self.cursor.x;
+            let n = run.len().min(cols - x);
+            let row = &mut self.grid[self.cursor.y];
+            let mut pen = self.cursor.pen;
+            if let Some(extra) = &self.cursor.extra {
+                pen.extra = row.add_extra((**extra).clone());
+            }
+            // Wide characters cut in half at either end lose their other half.
+            if row.cells[x].has(flag::SPACER) && x > 0 {
+                row.cells[x - 1].ch = ' ';
+                row.cells[x - 1].flags &= !flag::WIDE;
+            }
+            if row.cells[x + n - 1].has(flag::WIDE) && x + n < cols {
+                row.cells[x + n].flags &= !flag::SPACER;
+            }
+            for (cell, b) in row.cells[x..x + n].iter_mut().zip(run) {
+                *cell = Cell {
+                    ch: *b as char,
+                    ..pen
                 };
-                row.used = row.used.max(x + 1);
-                cursor.x = x + 1;
-                self.last_char = c;
+            }
+            row.used = row.used.max(x + n);
+            self.last_char = last as char;
+            run = &run[n..];
+            if x + n < cols {
+                self.cursor.x = x + n;
+                return;
+            }
+            self.cursor.x = cols - 1;
+            self.cursor.pending_wrap = self.modes.autowrap;
+            if !self.modes.autowrap {
+                // The rest piles up in the last column.
+                if !run.is_empty() {
+                    self.grid[self.cursor.y].cells[cols - 1].ch = last as char;
+                }
                 return;
             }
         }
-        self.put_char_slow(c);
     }
 
-    fn put_char_slow(&mut self, c: char) {
+    fn put_char(&mut self, c: char) {
         let c = if self.cursor.line_drawing[self.cursor.charset] {
             line_drawing(c)
         } else {
@@ -400,8 +597,7 @@ impl Term {
         } else {
             c.width().unwrap_or(0)
         };
-        // Combining characters come with the text shaping milestone.
-        if width == 0 || width > self.size.cols {
+        if self.join(c, width) || width == 0 || width > self.size.cols {
             return;
         }
         self.last_char = c;
@@ -427,20 +623,119 @@ impl Term {
         if self.modes.insert {
             self.insert_blank(width);
         }
+        if self.selection.is_some() {
+            self.touch(self.cursor.y, self.cursor.y);
+        }
 
         let x = self.cursor.x;
-        let cell = Cell {
+        let mut cell = Cell {
             ch: c,
             ..self.cursor.pen
         };
-        if width == 2 {
-            self.write_cell(
-                x,
-                Cell {
-                    flags: cell.flags | flag::WIDE,
-                    ..cell
-                },
-            );
+        if let Some(extra) = &self.cursor.extra {
+            cell.extra = self.grid[self.cursor.y].add_extra((**extra).clone());
+        }
+        let wide = Cell {
+            flags: cell.flags | flag::WIDE,
+            ..cell
+        };
+        let spacer = Cell {
+            ch: ' ',
+            flags: cell.flags | flag::SPACER,
+            ..cell
+        };
+        // Usually no wide character is cut in half, which saves some care.
+        let row = &mut self.grid[self.cursor.y];
+        match &mut row.cells[x..x + width] {
+            [a] if !a.has(flag::WIDE | flag::SPACER) => {
+                *a = cell;
+                row.used = row.used.max(x + 1);
+            }
+            [a, b] if !(a.has(flag::WIDE | flag::SPACER) || b.has(flag::WIDE | flag::SPACER)) => {
+                (*a, *b) = (wide, spacer);
+                row.used = row.used.max(x + 2);
+            }
+            [_] => self.write_cell(x, cell),
+            _ => {
+                self.write_cell(x, wide);
+                self.write_cell(x + 1, spacer);
+            }
+        }
+        self.advance_to(x + width);
+    }
+
+    fn advance_to(&mut self, x: usize) {
+        let cols = self.size.cols;
+        self.cursor.x = x.min(cols - 1);
+        self.cursor.pending_wrap = x >= cols && self.modes.autowrap;
+    }
+
+    /// Adds a character to the one before it if they form one symbol, such as a
+    /// letter and its accent or the parts of a family emoji.
+    #[inline]
+    fn join(&mut self, c: char, width: usize) -> bool {
+        // By far the most common case: an ordinary character after another.
+        let before = self
+            .cursor
+            .x
+            .saturating_sub(!self.cursor.pending_wrap as usize);
+        let extra = self.grid[self.cursor.y].cells[before].extra;
+        if width != 0 && extra == 0 && c < '\u{1f1e6}' {
+            return false;
+        }
+        self.join_slow(c, width)
+    }
+
+    fn join_slow(&mut self, c: char, width: usize) -> bool {
+        const JOINER: char = '\u{200d}';
+        const EMOJI_STYLE: char = '\u{fe0f}';
+        let is_flag = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+        let is_skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&c);
+
+        let row = &self.grid[self.cursor.y];
+        let mut x = match (self.cursor.pending_wrap, self.cursor.x) {
+            (true, x) => x,
+            (false, 0) => return width == 0,
+            (false, x) => x - 1,
+        };
+        if x > 0 && row.cells[x].has(flag::SPACER) {
+            x -= 1;
+        }
+        let cell = row.cells[x];
+        if width != 0 && cell.extra == 0 && !is_skin_tone && !is_flag(c) {
+            return false;
+        }
+        let extra = row.extra(&cell);
+        let joined = extra.map_or("", |e| e.joined.as_str());
+        let joins = if width == 0 {
+            // Invisible formatting characters have nothing to add.
+            !matches!(c, '\u{ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        } else {
+            joined.ends_with(JOINER)
+                || (is_skin_tone && cell.has(flag::WIDE))
+                || (is_flag(c) && is_flag(cell.ch) && joined.is_empty())
+        };
+        // The limit keeps hostile text from piling up accents without end.
+        if !joins || joined.len() > 64 {
+            return width == 0;
+        }
+        let mut extra = extra.cloned().unwrap_or_default();
+        extra.joined.push(c);
+
+        // An emoji style selector or a second flag letter makes it wide.
+        let cols = self.size.cols;
+        let widen = !cell.has(flag::WIDE)
+            && x + 1 < cols
+            && (is_flag(c)
+                || c == EMOJI_STYLE && [cell.ch, c].iter().collect::<String>().width() == 2);
+        self.touch(self.cursor.y, self.cursor.y);
+        let row = &mut self.grid[self.cursor.y];
+        let index = row.add_extra(extra);
+        row.cells[x].extra = index;
+        row.used = row.used.max(x + 1);
+        if widen {
+            let cell = row.cells[x];
             self.write_cell(
                 x + 1,
                 Cell {
@@ -449,16 +744,10 @@ impl Term {
                     ..cell
                 },
             );
-        } else {
-            self.write_cell(x, cell);
+            self.grid[self.cursor.y].cells[x].flags |= flag::WIDE;
+            self.advance_to(x + 2);
         }
-
-        if x + width < cols {
-            self.cursor.x = x + width;
-        } else {
-            self.cursor.x = cols - 1;
-            self.cursor.pending_wrap = self.modes.autowrap;
-        }
+        true
     }
 
     /// Writes one cell, blanking the other half of any wide character it cuts.
@@ -561,11 +850,11 @@ impl Term {
 
     fn save_cursor(&mut self) {
         self.cursor.origin = self.modes.origin;
-        self.saved[self.alt as usize] = self.cursor;
+        self.saved[self.alt as usize] = self.cursor.clone();
     }
 
     fn restore_cursor(&mut self) {
-        self.cursor = self.saved[self.alt as usize];
+        self.cursor = self.saved[self.alt as usize].clone();
         self.modes.origin = self.cursor.origin;
     }
 
@@ -580,10 +869,12 @@ impl Term {
     }
 
     fn clear_rows(&mut self, from: usize, to: usize) {
+        if from < to && self.selection.is_some() {
+            self.touch(from, to - 1);
+        }
         let blank = self.erased();
         for row in &mut self.grid[from..to] {
-            row.fill(0, row.cells.len(), blank);
-            row.wrapped = false;
+            row.clear(blank);
         }
     }
 
@@ -593,13 +884,40 @@ impl Term {
         if n == 0 {
             return;
         }
+        let bottom = self.bottom;
         if top == 0 && !self.alt {
             for y in 0..n {
                 self.push_history(y);
             }
+            // Lines keep their numbers as they move up, except for those below
+            // the region, which stay in place.
+            if bottom + 1 < self.size.rows {
+                self.touch(bottom + 1, self.size.rows - 1);
+                let first = self.scrolled + bottom as i64 + 1;
+                self.graphics
+                    .scroll(false, first, i64::MAX / 2, n as i64, self.size);
+            }
+            self.scrolled += n as i64;
+            if !self.graphics.is_empty() {
+                let oldest = self.scrolled - self.history.len() as i64;
+                self.graphics
+                    .erase(false, i64::MIN / 2, oldest - 1, self.size);
+            }
+        } else {
+            self.scroll_region(top, -(n as i64));
         }
         self.grid[top..=self.bottom].rotate_left(n);
         self.clear_rows(self.bottom + 1 - n, self.bottom + 1);
+    }
+
+    /// Moves what is attached to lines that scroll without leaving the screen.
+    fn scroll_region(&mut self, top: usize, by: i64) {
+        self.touch(top, self.bottom);
+        let (from, to) = (
+            self.scrolled + top as i64,
+            self.scrolled + self.bottom as i64,
+        );
+        self.graphics.scroll(self.alt, from, to, by, self.size);
     }
 
     fn push_history(&mut self, y: usize) {
@@ -627,6 +945,7 @@ impl Term {
         old.cells.extend_from_slice(&row.cells[..len]);
         old.wrapped = row.wrapped;
         old.used = len;
+        old.extras.clone_from(&row.extras);
         self.history.push_back(old);
         // Keep the view still while output arrives below it.
         if self.view > 0 {
@@ -636,6 +955,7 @@ impl Term {
 
     fn scroll_down(&mut self, top: usize, n: usize) {
         let n = n.min(self.bottom + 1 - top);
+        self.scroll_region(top, n as i64);
         self.grid[top..=self.bottom].rotate_right(n);
         self.clear_rows(top, top + n);
     }
@@ -652,6 +972,7 @@ impl Term {
         if (self.top..=self.bottom).contains(&y) {
             // Deleted lines are gone; they don't go to the scrollback.
             let n = n.min(self.bottom + 1 - y);
+            self.scroll_region(y, -(n as i64));
             self.grid[y..=self.bottom].rotate_left(n);
             self.clear_rows(self.bottom + 1 - n, self.bottom + 1);
             self.goto_col(0);
@@ -659,6 +980,7 @@ impl Term {
     }
 
     fn insert_blank(&mut self, n: usize) {
+        self.touch(self.cursor.y, self.cursor.y);
         let (x, blank) = (self.cursor.x, self.erased());
         let row = &mut self.grid[self.cursor.y];
         row.used = row.cells.len();
@@ -670,6 +992,7 @@ impl Term {
     }
 
     fn delete_chars(&mut self, n: usize) {
+        self.touch(self.cursor.y, self.cursor.y);
         let (x, blank) = (self.cursor.x, self.erased());
         let row = &mut self.grid[self.cursor.y];
         let len = row.cells.len();
@@ -683,6 +1006,7 @@ impl Term {
     }
 
     fn erase_in_row(&mut self, from: usize, to: usize) {
+        self.touch(self.cursor.y, self.cursor.y);
         let blank = self.erased();
         let row = &mut self.grid[self.cursor.y];
         let to = to.min(row.cells.len());
@@ -721,8 +1045,16 @@ impl Term {
                 self.clear_rows(0, y);
                 self.erase_in_row(0, x + 1);
             }
-            2 => self.clear_rows(0, rows),
+            2 => {
+                self.clear_rows(0, rows);
+                let bottom = self.scrolled + rows as i64;
+                self.graphics
+                    .erase(self.alt, self.scrolled, bottom, self.size);
+            }
             3 => {
+                self.graphics
+                    .erase(false, i64::MIN / 2, self.scrolled - 1, self.size);
+                self.selection = None;
                 self.history = VecDeque::new();
                 self.view = 0;
             }
@@ -738,6 +1070,8 @@ impl Term {
             std::mem::swap(&mut self.grid, &mut self.other);
             self.alt = on;
             self.view = 0;
+            self.selection = None;
+            self.hover = None;
         }
     }
 
@@ -746,15 +1080,18 @@ impl Term {
             bracketed_paste: self.modes.bracketed_paste,
             mouse: self.modes.mouse,
             mouse_sgr: self.modes.mouse_sgr,
+            mouse_pixels: self.modes.mouse_pixels,
             ..Modes::default()
         };
         self.top = 0;
         self.bottom = self.size.rows - 1;
         self.cursor.pen = Cell::BLANK;
+        self.cursor.extra = None;
         self.cursor.line_drawing = [false; 2];
         self.cursor.charset = 0;
         self.saved[self.alt as usize] = Cursor::default();
-        self.cursor_shape = CursorShape::Block;
+        self.cursor_shape = None;
+        self.cursor_blink = None;
     }
 
     fn full_reset(&mut self) {
@@ -762,9 +1099,10 @@ impl Term {
         self.soft_reset();
         self.modes = Modes::default();
         self.cursor = Cursor::default();
-        self.saved = [Cursor::default(); 2];
+        self.saved = Default::default();
         self.erase_display(2);
         self.erase_display(3);
+        self.graphics = Graphics::default();
         self.other = vec![Row::new(self.size.cols); self.size.rows];
         self.tabs = default_tabs(self.size.cols);
         self.palette = self.theme.clone();
@@ -772,8 +1110,10 @@ impl Term {
     }
 
     fn set_title(&mut self, title: String) {
-        self.title_changed |= self.title != title;
-        self.title = title;
+        if self.title != title {
+            self.title.clone_from(&title);
+            self.events.title = Some(title);
+        }
     }
 }
 

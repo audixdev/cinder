@@ -12,8 +12,12 @@ Options:
       --backend <name>           auto (default), wayland or x11
       --working-directory <dir>  Start in this directory
       --title <title>            Window title until a program sets one
+      --init-config              Write a commented example configuration; never
+                                 overwrites a file
   -h, --help                     Show this help
   -V, --version                  Show the version and git revision
+
+Settings are read from ~/.config/cinder/. See cinder(1).
 ";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,6 +39,7 @@ pub struct Options {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Run(Options),
+    InitConfig,
     Help,
     Version,
 }
@@ -55,6 +60,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Action, String> {
         match name {
             "-h" | "--help" => return Ok(Action::Help),
             "-V" | "--version" => return Ok(Action::Version),
+            "--init-config" => return Ok(Action::InitConfig),
             "--backend" => {
                 options.backend = match value(inline)?.as_str() {
                     "auto" => Backend::Auto,
@@ -108,6 +114,7 @@ mod tests {
         ];
         assert_eq!(parse(&args), Ok(Action::Run(expected)));
         assert_eq!(parse(&["-V"]), Ok(Action::Version));
+        assert_eq!(parse(&["--init-config"]), Ok(Action::InitConfig));
         assert_eq!(parse(&[]), Ok(Action::Run(Options::default())));
     }
 

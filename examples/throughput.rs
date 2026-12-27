@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use cinder::config::Config;
-use cinder::term::{Size, Term};
+use cinder::term::{Size, Stream, Term};
 
 fn main() {
     for path in std::env::args().skip(1) {
@@ -15,10 +15,10 @@ fn main() {
             cell_h: 18,
         };
         let mut term = Term::new(size, &Config::default());
-        let mut parser = vte::Parser::new();
+        let mut stream = Stream::default();
         let start = Instant::now();
         for chunk in data.chunks(64 * 1024) {
-            parser.advance(&mut term, chunk);
+            stream.advance(&mut term, chunk);
         }
         let seconds = start.elapsed().as_secs_f64();
         println!("{path}: {:.0} MB/s", data.len() as f64 / 1e6 / seconds);

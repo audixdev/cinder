@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Cinder
+GenericName=Terminal
+Comment=Fast, lightweight terminal that plays video
+Exec=cinder
+Icon=cinder
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;console;
+StartupNotify=true
+StartupWMClass=cinder
+Actions=new-window;
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+
+[Desktop Action new-window]
+Name=New Window
+Exec=cinder

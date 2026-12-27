@@ -1,5 +1,7 @@
 {
   lib,
+  installShellFiles,
+  ncurses,
   rustPlatform,
   pkg-config,
   fontconfig,
@@ -35,16 +37,32 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../Cargo.toml
       ../build.rs
+      ../assets
+      ../branding/icon.svg
+      ../docs/config.md
       ../src
+      ../themes
     ];
   };
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [
+    installShellFiles
+    ncurses
+    pkg-config
+  ];
   buildInputs = [ fontconfig ];
 
   env.CINDER_GIT_REV = rev;
+
+  postInstall = ''
+    installManPage assets/cinder.1
+    install -Dm644 assets/cinder.desktop -t $out/share/applications
+    install -Dm644 branding/icon.svg $out/share/icons/hicolor/scalable/apps/cinder.svg
+    mkdir -p $out/share/terminfo
+    tic -x -o $out/share/terminfo assets/cinder.terminfo
+  '';
 
   # An rpath instead of a wrapper: LD_LIBRARY_PATH would leak into the shell.
   postFixup = ''
